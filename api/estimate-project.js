@@ -11,8 +11,9 @@ import { storeProjectBundle, hydrateProjectFiles, authorizeProjectBundleWrite } 
 import { requireOwnedProject } from "../lib/owned-project-gate.js";
 import { requireOwner } from "../lib/owner-auth.js";
 
+const previewSimulationBuckets = new Map();
 const OPENAI_URL = "https://api.openai.com/v1/responses";
-function cors(res, req) { setCors(res, req, "POST, OPTIONS"); }
+function cors(res, req) { setCors(res, req, "GET, POST, OPTIONS"); }
 function fail(res, status, error, details) { return res.status(status).json({ error, ...(details ? { details } : {}) });}
 
 function extractText(data) {
@@ -37,7 +38,54 @@ function countryFromRequest(req, project) {
 export default async function handler(req, res) {
   cors(res, req);
   if (req.method === "OPTIONS") return res.status(204).end();
-  if (req.method !== "POST") return fail(res, 405, "Utilisez POST.");
+  // Public calculator: no account, no project creation, no AI and no signed quote.
+  if (req.method === "GET") {
+    res.setHeader("Cache-Control", "private, no-store");
+    const { typeDoc, niveau, pages: rawPages } = req.query || {};
+    const pages = Number(rawPages);
+    if (!["Mémoire","Thèse","Rapport","Dissertation","Devoir","Article scientifique","Autre"].includes(typeDoc) ||
+        !["Licence 1","Licence 2","Licence 3","Master 1","Master 2","Doctorat","Autre"].includes(niveau) ||
+        typeof rawPages !== "string" || !/^\d+$/.test(rawPages) || !Number.isInteger(pages) || pages < 1 || pages > 300)
+      return fail(res, 400, "Vérifiez le type de document, le niveau et le nombre de pages.");
+    let stage = "rate_limit";
+    try {
+      try {
+        await rateLimit(req, "public-price-simulation", 60, 60 * 1000);
+      } catch (error) {
+        // Preview-only local guard when preview Redis credentials are unavailable.
+        // Production retains the distributed fail-closed protection.
+        if (process.env.VERCEL_ENV !== "preview" || error?.status !== 503) throw error;
+        const now = Date.now();
+        const key = String(req.headers?.["x-forwarded-for"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim();
+        if (previewSimulationBuckets.size >= 1000) {
+          for (const [ip, entry] of previewSimulationBuckets) if (entry.until <= now) previewSimulationBuckets.delete(ip);
+          if (previewSimulationBuckets.size >= 1000 && !previewSimulationBuckets.has(key)) return fail(res, 503, "La simulation tarifaire est momentanément indisponible.");
+        }
+        const previous = previewSimulationBuckets.get(key);
+        const bucket = previous && previous.until > now ? previous : {count:0,until:now+60000};
+        if (bucket.count >= 30) return fail(res,429,"Trop de simulations. Réessayez dans un instant.");
+        bucket.count++;
+        previewSimulationBuckets.set(key,bucket);
+      }
+      stage = "pricing_config";
+      const settings = await readAdminSettings({ strict: true });
+      const maxPages = Math.max(1, Math.min(300, Number(settings.quotas?.maxPages) || 300));
+      if (pages > maxPages) return fail(res, 400, "Le nombre de pages dépasse la limite de " + maxPages + ".");
+      stage = "country";
+      const country = countryFromRequest(req);
+      if (country === "UNKNOWN") return fail(res, 503, "Votre pays n’a pas pu être détecté automatiquement. Réessayez sans VPN ou contactez le support.");
+      stage = "calculate";
+      const quotes = ["faible","moyenne","elevee"].map(complexity => calculateQuote({
+        project: {typeDoc, niveau, pages}, country, complexity, pricingConfig: settings.pricing_config
+      }));
+      const mid = quotes[1];
+      return res.status(200).json({simulation: {minimum: Math.min(...quotes.map(q=>q.estimatedAmount)), maximum: Math.max(...quotes.map(q=>q.estimatedAmount)), typical: mid.estimatedAmount, currency: mid.currency, countryDetected: true, pages, wordsPerPage: mid.wordsPerPage}});
+    } catch (error) {
+      console.warn("TRIMEMO_PUBLIC_SIMULATION_FAILURE", stage, Number(error?.status) || 0);
+      return fail(res, error?.status === 429 ? 429 : 503, "La simulation tarifaire est momentanément indisponible. Réessayez.", process.env.VERCEL_ENV === "preview" ? stage : undefined);
+    }
+  }
+  if (req.method !== "POST") return fail(res, 405, "Utilisez GET ou POST.");
   if (!process.env.TRIMEMO_CLAUDE_API_KEY) return fail(res, 500, "TRIMEMO_CLAUDE_API_KEY est absente du serveur.");
   let project = req.body?.project || {};
   if (!String(project.sujet || project.subject || "").trim()) return fail(res, 400, "Le sujet du projet est obligatoire.");
