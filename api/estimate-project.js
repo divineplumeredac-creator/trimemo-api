@@ -64,7 +64,7 @@ export default async function handler(req, res) {
       return res.status(200).json({simulation: {minimum: Math.min(...quotes.map(q=>q.estimatedAmount)), maximum: Math.max(...quotes.map(q=>q.estimatedAmount)), typical: mid.estimatedAmount, currency: mid.currency, countryDetected: true, pages, wordsPerPage: mid.wordsPerPage}});
     } catch (error) {
       console.warn("TRIMEMO_PUBLIC_SIMULATION_FAILURE", stage, Number(error?.status) || 0);
-      return fail(res, error?.status === 429 ? 429 : 503, "La simulation tarifaire est momentanément indisponible. Réessayez.");
+      return fail(res, error?.status === 429 ? 429 : 503, "La simulation tarifaire est momentanément indisponible. Réessayez.", process.env.VERCEL_ENV === "preview" ? stage : undefined);
     }
   }
   if (req.method !== "POST") return fail(res, 405, "Utilisez GET ou POST.");
