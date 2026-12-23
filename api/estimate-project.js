@@ -46,18 +46,24 @@ export default async function handler(req, res) {
         !["Licence 1","Licence 2","Licence 3","Master 1","Master 2","Doctorat","Autre"].includes(niveau) ||
         typeof rawPages !== "string" || !/^\d+$/.test(rawPages) || !Number.isInteger(pages) || pages < 1 || pages > 300)
       return fail(res, 400, "Vérifiez le type de document, le niveau et le nombre de pages.");
+    let stage = "rate_limit";
     try {
       await rateLimit(req, "public-price-simulation", 60, 60 * 1000);
+      stage = "pricing_config";
       const settings = await readAdminSettings({ strict: true });
       const maxPages = Math.max(1, Math.min(300, Number(settings.quotas?.maxPages) || 300));
       if (pages > maxPages) return fail(res, 400, "Le nombre de pages dépasse la limite de " + maxPages + ".");
+      stage = "country";
       const country = countryFromRequest(req);
+      if (country === "UNKNOWN") return fail(res, 503, "Votre pays n’a pas pu être détecté automatiquement. Réessayez sans VPN ou contactez le support.");
+      stage = "calculate";
       const quotes = ["faible","moyenne","elevee"].map(complexity => calculateQuote({
         project: {typeDoc, niveau, pages}, country, complexity, pricingConfig: settings.pricing_config
       }));
-      const [low, mid, high] = quotes;
-      return res.status(200).json({simulation: {minimum: Math.min(...quotes.map(q=>q.estimatedAmount)), maximum: Math.max(...quotes.map(q=>q.estimatedAmount)), typical: mid.estimatedAmount, currency: mid.currency, marketLabel: mid.marketLabel, countryDetected: country !== "UNKNOWN", pages, wordsPerPage: mid.wordsPerPage}});
+      const mid = quotes[1];
+      return res.status(200).json({simulation: {minimum: Math.min(...quotes.map(q=>q.estimatedAmount)), maximum: Math.max(...quotes.map(q=>q.estimatedAmount)), typical: mid.estimatedAmount, currency: mid.currency, countryDetected: true, pages, wordsPerPage: mid.wordsPerPage}});
     } catch (error) {
+      console.warn("TRIMEMO_PUBLIC_SIMULATION_FAILURE", stage, Number(error?.status) || 0);
       return fail(res, error?.status === 429 ? 429 : 503, "La simulation tarifaire est momentanément indisponible. Réessayez.");
     }
   }
