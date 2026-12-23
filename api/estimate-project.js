@@ -11,6 +11,7 @@ import { storeProjectBundle, hydrateProjectFiles, authorizeProjectBundleWrite } 
 import { requireOwnedProject } from "../lib/owned-project-gate.js";
 import { requireOwner } from "../lib/owner-auth.js";
 
+const previewSimulationBuckets = new Map();
 const OPENAI_URL = "https://api.openai.com/v1/responses";
 function cors(res, req) { setCors(res, req, "GET, POST, OPTIONS"); }
 function fail(res, status, error, details) { return res.status(status).json({ error, ...(details ? { details } : {}) });}
@@ -48,7 +49,24 @@ export default async function handler(req, res) {
       return fail(res, 400, "Vérifiez le type de document, le niveau et le nombre de pages.");
     let stage = "rate_limit";
     try {
-      await rateLimit(req, "public-price-simulation", 60, 60 * 1000);
+      try {
+        await rateLimit(req, "public-price-simulation", 60, 60 * 1000);
+      } catch (error) {
+        // Preview-only local guard when preview Redis credentials are unavailable.
+        // Production retains the distributed fail-closed protection.
+        if (process.env.VERCEL_ENV !== "preview" || error?.status !== 503) throw error;
+        const now = Date.now();
+        const key = String(req.headers?.["x-forwarded-for"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim();
+        if (previewSimulationBuckets.size >= 1000) {
+          for (const [ip, entry] of previewSimulationBuckets) if (entry.until <= now) previewSimulationBuckets.delete(ip);
+          if (previewSimulationBuckets.size >= 1000 && !previewSimulationBuckets.has(key)) return fail(res, 503, "La simulation tarifaire est momentanément indisponible.");
+        }
+        const previous = previewSimulationBuckets.get(key);
+        const bucket = previous && previous.until > now ? previous : {count:0,until:now+60000};
+        if (bucket.count >= 30) return fail(res,429,"Trop de simulations. Réessayez dans un instant.");
+        bucket.count++;
+        previewSimulationBuckets.set(key,bucket);
+      }
       stage = "pricing_config";
       const settings = await readAdminSettings({ strict: true });
       const maxPages = Math.max(1, Math.min(300, Number(settings.quotas?.maxPages) || 300));
